@@ -1,0 +1,1304 @@
+# BigQuery Anomaly Detection: 3-Tier Strategy
+
+
+## E-commerce Checkout Pipeline - End-to-End Demo
+
+### Three Detection Tiers:
+1. **TimesFM** → Real-time latency spike detection (zero training required)
+2. **ARIMA+** → Revenue forecasting & anomaly detection (statistical model)
+3. **Gemini** → AI-powered root cause analysis
+
+### Dataset:
+- 60 days of e-commerce checkout logs (~720K transactions)
+- Realistic weekly seasonality patterns
+- Pre-injected anomalies for demonstration
+
+
+
+# Preperation
+add dates like black friday and others... to show a known anomaly which will. not be tagged as anomly
+# Environment Setup
+!pip install -q google-cloud-bigquery pandas numpy plotly db-dtypes pyarrow
+
+import pandas as pd
+import numpy as np
+from datetime import datetime, timedelta
+from google.cloud import bigquery
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
+import warnings
+warnings.filterwarnings('ignore')
+
+PROJECT_ID = 'tests-387109'
+DATASET_ID = 'ad_demo_dataset'
+CLIENT = bigquery.Client(project=PROJECT_ID)
+
+---
+## Step 1: Create Dataset & Tables
+
+%%bigquery
+
+CREATE SCHEMA IF NOT EXISTS `tests-387109.ad_demo_dataset`
+OPTIONS(location='US');
+
+CREATE OR REPLACE TABLE `tests-387109.ad_demo_dataset.checkout_logs` (
+    event_time DATETIME,
+    latency_ms INT64,
+    transaction_id STRING,
+    is_success BOOL,
+    product_category STRING,
+    payment_method STRING,
+    user_id STRING,
+    ip_address STRING
+)
+    PARTITION BY DATE(event_time)
+;
+
+CREATE OR REPLACE TABLE `tests-387109.ad_demo_dataset.transactions_daily` (
+    date DATE,
+    total_successful_transactions INT64
+);
+
+
+---
+## Step 2: Generate & Load Historical Data (7 Days- change later)
+Python required for data generation and streaming to BigQuery
+
+
+
+# Ensure TABLE_ID and CLIENT are defined
+TABLE_ID = f'{PROJECT_ID}.{DATASET_ID}.checkout_logs'
+
+# CRITICAL: We changed the default to 7 days and updated the anomaly injection point
+def generate_and_load_data(days=7):
+    # Historical window now starts 7 days ago
+    start_date = datetime.now() - timedelta(days=days)
+    data = []
+    payment_methods = ['VISA', 'MASTERCARD', 'AMEX', 'PAYPAL']
+    categories = ['Electronics', 'Software', 'Books', 'Subscriptions']
+
+    # Tier 2 Anomaly: Moved from Day 50 to Day 4 to ensure it lands in the 7-day window
+    anomaly_date = start_date + timedelta(days=4)
+
+    for i in range(days * 24):
+        current_time = start_date + timedelta(hours=i)
+        day_of_week = current_time.weekday()
+
+        # Weekly seasonality
+        day_multiplier = 1.2 if day_of_week in [0, 4] else (0.7 if day_of_week in [5, 6] else 1.0)
+        base_transactions = int(500 * day_multiplier)
+        success_rate = 0.98
+
+        # --- TIER 2 (ARIMA+) ANOMALY (30% transaction drop) ---
+        if current_time.date() == anomaly_date.date():
+            base_transactions = int(base_transactions * 0.70)
+            success_rate = 0.95
+
+        for j in range(base_transactions):
+
+            # Use .replace(tzinfo=None) for DATETIME type consistency and efficient partitioning
+            transaction_time = (current_time + timedelta(seconds=np.random.randint(0, 3600))).replace(tzinfo=None)
+
+            data.append({
+                'event_time': transaction_time,
+                # CRITICAL: Using the wider standard deviation (150) to introduce realistic variance
+                'latency_ms': max(50, int(np.random.normal(300, 150))),
+                'transaction_id': f'TID_{i}_{j}',
+                'is_success': np.random.rand() < success_rate,
+                'user_id': f'user_{np.random.randint(1000, 9999)}',
+                'ip_address': f'192.168.{np.random.randint(1, 255)}.{np.random.randint(1, 255)}',
+                'product_category': np.random.choice(categories, p=[0.3, 0.2, 0.2, 0.3]),
+                'payment_method': np.random.choice(payment_methods)
+            })
+
+    df = pd.DataFrame(data)
+
+    # Stream to BigQuery
+    job_config = bigquery.LoadJobConfig(write_disposition="WRITE_TRUNCATE")
+    CLIENT.load_table_from_dataframe(
+        df, TABLE_ID, job_config=job_config
+    ).result()
+    print(f"✅ Loaded {len(df)} historical records for the last {days} days.")
+
+    return df, anomaly_date
+
+# Execute the function with the new 7-day default
+df_historical, anomaly_date = generate_and_load_data()
+# Visualize Historical Data
+df_historical['date'] = pd.to_datetime(df_historical['event_time']).dt.date
+daily_stats = df_historical.groupby('date').agg({
+    'transaction_id': 'count',
+    'is_success': 'sum',
+    'latency_ms': 'mean'
+}).reset_index()
+daily_stats.columns = ['date', 'total_txn', 'successful_txn', 'avg_latency']
+
+fig = make_subplots(
+    rows=2, cols=1,
+    subplot_titles=('Daily Successful Transactions', 'Average Latency (ms)'),
+    vertical_spacing=0.12,
+    row_heights=[0.6, 0.4]
+)
+
+fig.add_trace(go.Scatter(
+    x=daily_stats['date'], y=daily_stats['successful_txn'],
+    mode='lines', name='Transactions',
+    line=dict(color='#4285F4', width=2),
+    fill='tozeroy', fillcolor='rgba(66, 133, 244, 0.1)'
+), row=1, col=1)
+
+fig.add_vline(x=anomaly_date.timestamp() * 1000, line_dash="dash",
+              line_color="red", annotation_text="Anomaly Day 50", row=1, col=1)
+
+fig.add_trace(go.Scatter(
+    x=daily_stats['date'], y=daily_stats['avg_latency'],
+    mode='lines', name='Latency',
+    line=dict(color='#34A853', width=2)
+), row=2, col=1)
+
+fig.update_xaxes(title_text="Date", row=2, col=1)
+fig.update_yaxes(title_text="Transactions", row=1, col=1)
+fig.update_yaxes(title_text="Milliseconds", row=2, col=1)
+fig.update_layout(height=700, title_text="📊 Historical Data Overview (60 Days)", showlegend=False)
+fig.show()
+
+---
+## Step 3: Create Aggregated Views/Tables
+
+%%bigquery
+
+INSERT INTO `tests-387109.ad_demo_dataset.transactions_daily` (date, total_successful_transactions)
+SELECT
+    DATE(event_time) AS date,
+    COUNT(*) AS total_successful_transactions
+FROM `tests-387109.ad_demo_dataset.checkout_logs`
+WHERE is_success = TRUE
+GROUP BY 1;
+%%bigquery
+
+CREATE OR REPLACE VIEW `tests-387109.ad_demo_dataset.latency_history` AS
+SELECT
+  DATETIME_TRUNC(event_time, MINUTE) AS time_bucket,
+  AVG(latency_ms) AS avg_latency_ms,
+  MIN(latency_ms) AS min_latency_ms,
+  MAX(latency_ms) AS max_latency_ms,
+  STDDEV(latency_ms) AS stddev_latency_ms,
+  COUNT(*) AS transaction_count
+FROM `tests-387109.ad_demo_dataset.checkout_logs`
+WHERE
+    DATE(event_time) >= DATE_SUB(CURRENT_DATE(), INTERVAL 7 DAY)
+    AND event_time < DATETIME_SUB(CURRENT_DATETIME(), INTERVAL 15 MINUTE)
+GROUP BY time_bucket;
+%%bigquery
+CREATE OR REPLACE VIEW `tests-387109.ad_demo_dataset.latency_current` AS
+SELECT
+  DATETIME_TRUNC(event_time, minute) AS time_bucket,
+  AVG(latency_ms) AS avg_latency_ms,
+  COUNT(*) AS transaction_count
+FROM `tests-387109.ad_demo_dataset.checkout_logs`
+WHERE
+DATE(event_time) = CURRENT_DATE()
+and event_time >= DATETIME_SUB(CURRENT_DATETIME(), INTERVAL 15 minute)
+GROUP BY time_bucket;
+
+# TIER 1: TimesFM Real-Time Detection
+
+
+
+
+## Step 1.1: Inject Latency Spike & Detect
+**Use Case:** Sudden infrastructure issue causes 5000ms latency
+**Method:** Zero-training foundation model (TimesFM)
+# Revised Streamer: Fills the entire last 15 minutes of "Normal" data in ONE batch
+def backfill_recent_normal_data(client, table_id, duration_minutes=15):
+    """Generates and loads a single batch of 'Normal' transactions covering the last 15 minutes."""
+    now = datetime.now()
+    start_time = now - timedelta(minutes=duration_minutes)
+    data = []
+
+    # We aim for roughly 50 transactions per minute, spread evenly
+    target_transactions = 50 * duration_minutes
+
+    # The time step is calculated to spread the transactions evenly over 15 minutes
+    time_step_seconds = (duration_minutes * 60) / target_transactions
+    current_time = start_time
+
+    for j in range(target_transactions):
+
+        # Calculate the precise timestamp for even spread
+        current_time += timedelta(seconds=time_step_seconds)
+
+        data.append({
+            'event_time': current_time + timedelta(milliseconds=np.random.randint(0, 500)), # Add small random offset
+            'latency_ms': max(50, int(np.random.normal(300, 50))), # Normal latency (~300ms)
+            'transaction_id': f'BACKFILL_TID_{j}',
+            'is_success': np.random.rand() < 0.98,
+            'user_id': f'live_user_{np.random.randint(1000, 9999)}',
+            'ip_address': f'192.168.{np.random.randint(1, 255)}.{np.random.randint(1, 255)}',
+            'product_category': np.random.choice(['Electronics', 'Software', 'Books', 'Subscriptions']),
+            'payment_method': np.random.choice(['VISA', 'MASTERCARD', 'AMEX', 'PAYPAL'])
+        })
+
+    df = pd.DataFrame(data)
+
+    # WRITE_APPEND is used to add this recent baseline after the historical data
+    job_config = bigquery.LoadJobConfig(write_disposition="WRITE_APPEND")
+    client.load_table_from_dataframe(
+        df, table_id, job_config=job_config
+    ).result()
+
+    print(f"✅ Loaded {len(df)} NORMAL transactions, spread evenly over the last 15 minutes.")
+
+# Execute this function once after your historical load (Step 1)
+# backfill_recent_normal_data(CLIENT, TABLE_ID, duration_minutes=15)
+
+
+
+    # Revised Spike Injector: Creates a highly concentrated 1-minute burst
+def inject_latency_spike():
+    data = []
+    # Spike injection time is 5 minutes ago, but all transactions happen within 60 seconds
+    spike_time = datetime.now() - timedelta(minutes=5)
+    spike_duration_seconds = 60 # All spikes happen within 1 minute
+
+    # Inject 300 transactions to maximize density within the minute
+    for i in range(300):
+        data.append({
+            'event_time': spike_time + timedelta(seconds=np.random.randint(0, spike_duration_seconds)),
+            'latency_ms': int(np.random.normal(15000, 1000)), # HIGH latency (15,000 ms)
+            'transaction_id': f'SPIKE_{i}',
+            'is_success': False,
+            'user_id': f'user_{i}',
+            'ip_address': f'203.0.113.{np.random.randint(10, 50)}',
+            'product_category': 'Subscriptions',
+            'payment_method': 'VISA'
+        })
+
+    df_anomaly = pd.DataFrame(data)
+    job_config = bigquery.LoadJobConfig(write_disposition="WRITE_APPEND")
+    CLIENT.load_table_from_dataframe(
+        df_anomaly, TABLE_ID, job_config=job_config
+    ).result()
+    print(f"🚨 INJECTED 300 SPIKES concentrated around {spike_time.strftime('%H:%M:%S')}")
+
+    time.sleep(5)
+    return spike_time
+# Assuming CLIENT and TABLE_ID were defined in the Environment Setup block.
+
+# Execute the backfill function once to load ~15 minutes of current, normal data.
+backfill_recent_normal_data(CLIENT, TABLE_ID, duration_minutes=15)
+# Execute Anomaly Injection
+latency_spike_time = inject_latency_spike()
+ADD a step to show how my data looks like
+
+%%bigquery df_timesfm
+
+SELECT *
+FROM
+  AI.DETECT_ANOMALIES(
+    TABLE `tests-387109.ad_demo_dataset.latency_history`,
+    TABLE `tests-387109.ad_demo_dataset.latency_current`,
+    data_col => 'avg_latency_ms',
+    timestamp_col => 'time_bucket',
+    ANOMALY_PROB_THRESHOLD => 0.85
+)
+ORDER BY
+    time_bucket DESC
+;
+
+
+# --- TIER 1: TIMESFM DETECTION VISUALIZATION ---
+
+import plotly.graph_objects as go
+
+# NOTE: This code uses the exact column names from the AI.DETECT_ANOMALIES output.
+
+fig = go.Figure()
+
+# 1. Prediction Bounds (Confidence Interval Area)
+# The bounds traces must be plotted first to appear in the background.
+
+# Plot Upper Bound (Start of the filled area)
+fig.add_trace(go.Scatter(
+    x=df_timesfm['time_series_timestamp'], # <--- CORRECTED NAME
+    y=df_timesfm['upper_bound'],
+    fill=None,
+    mode='lines',
+    line=dict(width=0),
+    showlegend=False,
+    hoverinfo='skip'
+))
+
+# Plot Lower Bound (End of the filled area)
+fig.add_trace(go.Scatter(
+    x=df_timesfm['time_series_timestamp'], # <--- CORRECTED NAME
+    y=df_timesfm['lower_bound'],
+    fill='tonexty', # Fills the space between the upper bound and this trace
+    mode='lines',
+    line=dict(width=0),
+    fillcolor='rgba(66, 133, 244, 0.2)',
+    name='Prediction Bounds',
+    hoverinfo='skip'
+))
+
+# 2. Actual Data Trace (Normal Average Latency)
+df_normal_tf = df_timesfm[df_timesfm['is_anomaly'] == False]
+fig.add_trace(go.Scatter(
+    x=df_normal_tf['time_series_timestamp'], # <--- CORRECTED NAME
+    y=df_normal_tf['time_series_data'],      # <--- CORRECTED NAME
+    mode='lines+markers',
+    name='Average Latency (Normal)',
+    line=dict(color='#4285F4', width=2),
+    marker=dict(size=6)
+))
+
+# 3. Anomaly Trace (The Spike Marker)
+df_anomalies_tf = df_timesfm[df_timesfm['is_anomaly'] == True]
+if len(df_anomalies_tf) > 0:
+    fig.add_trace(go.Scatter(
+        x=df_anomalies_tf['time_series_timestamp'], # <--- CORRECTED NAME
+        y=df_anomalies_tf['time_series_data'],      # <--- CORRECTED NAME
+        mode='markers',
+        name='🚨 Anomaly Detected',
+        marker=dict(color='red', size=15, symbol='x', line=dict(width=2))
+    ))
+
+fig.update_layout(
+    title='⚡ Tier 1: TimesFM Spike Detection (With Bounds)',
+    xaxis_title='Timestamp',
+    yaxis_title='Average Latency (ms)',
+    height=600,
+    hovermode='x unified',
+    showlegend=True
+)
+fig.show()
+# TIER 2: ARIMA+ Model Training
+
+---
+
+## Step 2.1: Train Time Series Forecasting Model
+**Note:** This takes 3-5 minutes. ARIMA+ automatically:
+- Detects seasonality patterns
+- Selects optimal parameters
+- Handles holidays (US calendar)
+
+%%bigquery
+
+CREATE OR REPLACE MODEL `tests-387109.ad_demo_dataset.transactions_arima_model`
+OPTIONS(
+    model_type='ARIMA_PLUS',
+    time_series_timestamp_col='date',
+    time_series_data_col='total_successful_transactions',
+    auto_arima=TRUE,
+    data_frequency='DAILY',
+    holiday_region='US'
+) AS
+SELECT
+    date,
+    total_successful_transactions
+FROM `tests-387109.ad_demo_dataset.transactions_daily`
+ORDER BY date;
+
+---
+## Step 2.2: Generate Predictions (Explaining the Model)
+
+This shows **how ARIMA+ works** before we detect anomalies:
+- Historical data (training)
+- Forecast with confidence intervals
+- This is what the model "expects" to see
+
+show over time graph
+%%bigquery df_forecast
+
+-- Generate forecast for historical period + 10 days ahead
+SELECT
+    forecast_timestamp,
+    forecast_value,
+    prediction_interval_lower_bound,
+    prediction_interval_upper_bound,
+    standard_error,
+    confidence_level
+FROM ML.FORECAST(
+    MODEL `tests-387109.ad_demo_dataset.transactions_arima_model`,
+    STRUCT(10 AS horizon, 0.95 AS confidence_level, TRUE AS include_history)
+)
+ORDER BY forecast_timestamp;
+
+# Visualize ARIMA+ Forecast
+fig = go.Figure()
+
+fig.add_trace(go.Scatter(
+    x=df_forecast['forecast_timestamp'],
+    y=df_forecast['forecast_value'],
+    mode='lines',
+    name='Forecast',
+    line=dict(color='#4285F4', width=3)
+))
+
+fig.add_trace(go.Scatter(
+    x=df_forecast['forecast_timestamp'],
+    y=df_forecast['prediction_interval_upper_bound'],
+    fill=None,
+    mode='lines',
+    line=dict(width=0),
+    showlegend=False
+))
+
+fig.add_trace(go.Scatter(
+    x=df_forecast['forecast_timestamp'],
+    y=df_forecast['prediction_interval_lower_bound'],
+    fill='tonexty',
+    mode='lines',
+    line=dict(width=0),
+    fillcolor='rgba(66, 133, 244, 0.2)',
+    name='95% Confidence Interval'
+))
+
+fig.update_layout(
+    title='📈 ARIMA+ Forecast: What the Model Expects',
+    xaxis_title='Date',
+    yaxis_title='Predicted Transactions',
+    height=500,
+    hovermode='x unified'
+)
+fig.show()
+
+---
+## Step 2.3: Detect Anomalies (Actual vs Predicted)
+
+Now we overlay **actual data** on top of predictions to find anomalies:
+- Points outside confidence bounds = anomalies
+
+%%bigquery df_arima_detection
+
+WITH predictions AS (
+    SELECT
+        CAST(forecast_timestamp AS DATE) AS date,
+        forecast_value,
+        prediction_interval_lower_bound AS lower_bound,
+        prediction_interval_upper_bound AS upper_bound
+    FROM ML.FORECAST(
+        MODEL `tests-387109.ad_demo_dataset.transactions_arima_model`,
+        STRUCT(10 AS horizon, 0.95 AS confidence_level)
+    )
+),
+actuals AS (
+    SELECT
+        date,
+        total_successful_transactions AS actual_value
+    FROM `tests-387109.ad_demo_dataset.transactions_daily`
+)
+SELECT
+    a.date,
+    a.actual_value,
+    p.forecast_value,
+    p.lower_bound,
+    p.upper_bound,
+    CASE
+        WHEN a.actual_value < p.lower_bound OR a.actual_value > p.upper_bound THEN TRUE
+        ELSE FALSE
+    END AS is_anomaly,
+    CASE
+        WHEN a.actual_value < p.lower_bound THEN (p.lower_bound - a.actual_value) / p.lower_bound
+        WHEN a.actual_value > p.upper_bound THEN (a.actual_value - p.upper_bound) / p.upper_bound
+        ELSE 0
+    END AS anomaly_severity
+FROM actuals a
+LEFT JOIN predictions p USING(date)
+WHERE p.date IS NOT NULL
+ORDER BY a.date;
+
+# Visualize Predictions + Anomaly Detection
+fig = go.Figure()
+
+# Confidence interval
+fig.add_trace(go.Scatter(
+    x=df_arima_detection['date'],
+    y=df_arima_detection['upper_bound'],
+    fill=None,
+    mode='lines',
+    line=dict(width=0),
+    showlegend=False,
+    hoverinfo='skip'
+))
+
+fig.add_trace(go.Scatter(
+    x=df_arima_detection['date'],
+    y=df_arima_detection['lower_bound'],
+    fill='tonexty',
+    mode='lines',
+    line=dict(width=0),
+    fillcolor='rgba(144, 238, 144, 0.2)',
+    name='Normal Range (95% CI)',
+    hoverinfo='skip'
+))
+
+# Forecast line
+fig.add_trace(go.Scatter(
+    x=df_arima_detection['date'],
+    y=df_arima_detection['forecast_value'],
+    mode='lines',
+    name='Expected (Forecast)',
+    line=dict(color='#34A853', width=2, dash='dash')
+))
+
+# Actual values (normal)
+df_normal = df_arima_detection[df_arima_detection['is_anomaly'] == False]
+fig.add_trace(go.Scatter(
+    x=df_normal['date'],
+    y=df_normal['actual_value'],
+    mode='markers+lines',
+    name='Actual (Normal)',
+    marker=dict(color='#4285F4', size=6),
+    line=dict(color='#4285F4', width=2)
+))
+
+# Anomalies
+df_anomalies = df_arima_detection[df_arima_detection['is_anomaly'] == True]
+fig.add_trace(go.Scatter(
+    x=df_anomalies['date'],
+    y=df_anomalies['actual_value'],
+    mode='markers',
+    name='🚨 Anomaly Detected',
+    marker=dict(color='red', size=15, symbol='x', line=dict(width=2, color='darkred'))
+))
+
+fig.update_layout(
+    title='🎯 ARIMA+ Anomaly Detection: Actual vs Predicted with Bounds',
+    xaxis_title='Date',
+    yaxis_title='Successful Transactions',
+    height=600,
+    hovermode='x unified',
+    legend=dict(x=0.01, y=0.99, bgcolor='rgba(255,255,255,0.8)')
+)
+fig.show()
+
+# Summary table
+anomalies_summary = df_anomalies[['date', 'actual_value', 'forecast_value', 'lower_bound', 'upper_bound', 'anomaly_severity']]
+if len(anomalies_summary) > 0:
+    display(anomalies_summary)
+# Arima new
+%%bigquery
+
+CREATE OR REPLACE TABLE `tests-387109.ad_demo_dataset.daily_transactions` AS
+SELECT
+  DATE(event_time) AS transaction_date,
+  COUNT(*) AS transaction_count,
+  AVG(latency_ms) AS avg_latency_ms,
+  MAX(latency_ms) AS max_latency_ms,
+  STDDEV(latency_ms) AS stddev_latency_ms,
+  SUM(CASE WHEN is_success THEN 1 ELSE 0 END) AS successful_transactions,
+  SAFE_DIVIDE(
+    SUM(CASE WHEN is_success THEN 1 ELSE 0 END),
+    COUNT(*)
+  ) * 100 AS success_rate_pct,
+  COUNT(DISTINCT user_id) AS unique_users,
+  COUNT(DISTINCT product_category) AS unique_categories,
+  COUNT(DISTINCT payment_method) AS unique_payment_methods
+FROM `tests-387109.ad_demo_dataset.checkout_logs`
+GROUP BY transaction_date
+ORDER BY transaction_date;
+%%bigquery
+
+SELECT *
+FROM `tests-387109.ad_demo_dataset.daily_transactions`
+ORDER BY transaction_date DESC
+LIMIT 30;
+
+from matplotlib import pyplot as plt
+import seaborn as sns
+def _plot_series(series, series_name, series_index=0):
+  palette = list(sns.palettes.mpl_palette('Dark2'))
+  xs = series['transaction_date']
+  ys = series['transaction_count']
+
+  plt.plot(xs, ys, label=series_name, color=palette[series_index % len(palette)])
+
+fig, ax = plt.subplots(figsize=(10, 5.2), layout='constrained')
+df_sorted = _df_10.sort_values('transaction_date', ascending=True)
+_plot_series(df_sorted, '')
+sns.despine(fig=fig, ax=ax)
+plt.xlabel('transaction_date')
+_ = plt.ylabel('transaction_count')
+%%bigquery
+#  Train ARIMA model on historical data (excluding last 7 days for testing)
+CREATE OR REPLACE MODEL `tests-387109.ad_demo_dataset.transaction_arima_model`
+OPTIONS(
+  model_type='ARIMA_PLUS',
+  time_series_timestamp_col='transaction_date',
+  time_series_data_col='transaction_count',
+  auto_arima=TRUE,
+  data_frequency='DAILY',
+  holiday_region='US'
+) AS
+SELECT
+  transaction_date,
+  transaction_count
+FROM `tests-387109.ad_demo_dataset.daily_transactions`
+WHERE transaction_date <= DATE_SUB(CURRENT_DATE(), INTERVAL 2 DAY);
+%%bigquery
+
+SELECT *
+FROM ML.EVALUATE(MODEL `tests-387109.ad_demo_dataset.transaction_arima_model`);
+
+-- 📊 Key metrics to look at:
+--    - mean_absolute_error (MAE): Lower is better
+--    - mean_absolute_percentage_error (MAPE): Lower is better ???
+
+%%bigquery
+#  Generate 14-day forecast with 95% confidence intervals
+WITH forecast_data AS (
+  SELECT
+    forecast_timestamp,
+    forecast_value AS predicted_transactions,
+    prediction_interval_lower_bound AS lower_bound,
+    prediction_interval_upper_bound AS upper_bound,
+    standard_error
+  FROM ML.FORECAST(
+    MODEL `tests-387109.ad_demo_dataset.transaction_arima_model`,
+    STRUCT(
+      14 AS horizon,
+      0.95 AS confidence_level
+    )
+  )
+)
+SELECT
+  forecast_timestamp,
+  predicted_transactions,
+  lower_bound,
+  upper_bound,
+  -- Create fill values for area chart
+  upper_bound - lower_bound AS confidence_band_width,
+  ROUND((upper_bound - predicted_transactions) / predicted_transactions * 100, 1) AS upper_variance_pct,
+  ROUND((predicted_transactions - lower_bound) / predicted_transactions * 100, 1) AS lower_variance_pct
+FROM forecast_data
+ORDER BY forecast_timestamp;
+
+# ============================================================================
+# VISUALIZATION: Forecast with Confidence Interval Bands
+# Add this as a Python cell right after the forecast SQL query
+# ============================================================================
+
+import matplotlib.pyplot as plt
+import matplotlib.dates as mdates
+from google.cloud import bigquery
+
+# Initialize BigQuery client
+client = bigquery.Client()
+
+# Query to get forecast data
+query = """
+SELECT
+  forecast_timestamp,
+  forecast_value AS predicted_transactions,
+  prediction_interval_lower_bound AS lower_bound,
+  prediction_interval_upper_bound AS upper_bound
+FROM ML.FORECAST(
+  MODEL `tests-387109.ad_demo_dataset.transaction_arima_model`,
+  STRUCT(
+    14 AS horizon,
+    0.95 AS confidence_level
+  )
+)
+ORDER BY forecast_timestamp
+"""
+
+# Get forecast data
+df_forecast = client.query(query.replace('tests-387109.ad_demo_dataset', 'tests-387109.ad_demo_dataset')).to_dataframe()
+
+# Query to get recent historical data for context
+query_historical = """
+SELECT
+  transaction_date,
+  transaction_count
+FROM `tests-387109.ad_demo_dataset.daily_transactions`
+WHERE transaction_date >= DATE_SUB(CURRENT_DATE(), INTERVAL 30 DAY)
+ORDER BY transaction_date
+"""
+
+df_historical = client.query(query_historical.replace('tests-387109.ad_demo_dataset', 'tests-387109.ad_demo_dataset')).to_dataframe()
+
+# Create the visualization
+fig, ax = plt.subplots(figsize=(16, 8))
+
+# Plot historical data
+ax.plot(df_historical['transaction_date'],
+        df_historical['transaction_count'],
+        marker='o',
+        linewidth=2.5,
+        markersize=6,
+        color='#2E86AB',
+        label='Historical Actual',
+        zorder=3)
+
+# Plot forecast line
+ax.plot(df_forecast['forecast_timestamp'],
+        df_forecast['predicted_transactions'],
+        marker='s',
+        linewidth=2.5,
+        markersize=6,
+        color='#F18F01',
+        label='Forecast',
+        linestyle='--',
+        zorder=3)
+
+# Fill confidence interval area (THE KEY PART!)
+ax.fill_between(df_forecast['forecast_timestamp'],
+                df_forecast['lower_bound'],
+                df_forecast['upper_bound'],
+                alpha=0.3,
+                color='#F18F01',
+                label='95% Confidence Interval',
+                zorder=2)
+
+# Add boundary lines
+ax.plot(df_forecast['forecast_timestamp'],
+        df_forecast['upper_bound'],
+        linewidth=1.5,
+        color='#F18F01',
+        linestyle=':',
+        alpha=0.7,
+        zorder=2)
+
+ax.plot(df_forecast['forecast_timestamp'],
+        df_forecast['lower_bound'],
+        linewidth=1.5,
+        color='#F18F01',
+        linestyle=':',
+        alpha=0.7,
+        zorder=2)
+
+# Add vertical line to separate historical from forecast
+if len(df_historical) > 0:
+    last_date = df_historical['transaction_date'].max()
+    ax.axvline(x=last_date, color='gray', linestyle='--', linewidth=1, alpha=0.5, zorder=1)
+    ax.text(last_date, ax.get_ylim()[1] * 0.95, '  Forecast Begins',
+            rotation=0, verticalalignment='top', fontsize=10, color='gray')
+
+# Formatting
+ax.set_title('Transaction Forecast with 95% Confidence Intervals\nThe Shaded Area Shows "Normal" Expected Range',
+             fontsize=16, fontweight='bold', pad=20)
+ax.set_xlabel('Date', fontsize=13, fontweight='bold')
+ax.set_ylabel('Transaction Count', fontsize=13, fontweight='bold')
+ax.legend(fontsize=12, loc='upper left', framealpha=0.9)
+ax.grid(True, alpha=0.3, linestyle='--')
+
+# Format x-axis dates
+ax.xaxis.set_major_formatter(mdates.DateFormatter('%Y-%m-%d'))
+ax.xaxis.set_major_locator(mdates.DayLocator(interval=3))
+plt.xticks(rotation=45, ha='right')
+
+# Add annotation box
+textstr = '💡 Key Insight:\nTransactions outside the\nshaded area are anomalies!'
+props = dict(boxstyle='round', facecolor='wheat', alpha=0.8)
+ax.text(0.02, 0.98, textstr, transform=ax.transAxes, fontsize=11,
+        verticalalignment='top', bbox=props)
+
+plt.tight_layout()
+plt.show()
+
+print("\n" + "="*80)
+print("📊 FORECAST VISUALIZATION COMPLETE")
+print("="*80)
+print(f"\n✅ Historical data points: {len(df_historical)}")
+print(f"✅ Forecast days: {len(df_forecast)}")
+print(f"\n🎯 The shaded orange area represents the 95% confidence interval")
+print(f"   Any actual values outside this range will be flagged as anomalies!")
+%%bigquery
+
+WITH forecast AS (
+  SELECT
+    DATE(forecast_timestamp) AS date,  -- Convert TIMESTAMP to DATE
+    forecast_value AS predicted,
+    prediction_interval_lower_bound AS lower_bound,
+    prediction_interval_upper_bound AS upper_bound
+  FROM ML.FORECAST(
+    MODEL `tests-387109.ad_demo_dataset.transaction_arima_model`,
+    STRUCT(14 AS horizon, 0.95 AS confidence_level)
+  )
+),
+historical AS (
+  SELECT
+    transaction_date AS date,
+    transaction_count AS actual,
+    CAST(NULL AS FLOAT64) AS predicted,      -- Explicitly cast NULL to match type
+    CAST(NULL AS FLOAT64) AS lower_bound,
+    CAST(NULL AS FLOAT64) AS upper_bound
+  FROM `tests-387109.ad_demo_dataset.daily_transactions`
+  WHERE transaction_date >= DATE_SUB(CURRENT_DATE(), INTERVAL 30 DAY)
+)
+SELECT
+  date,
+  actual,
+  predicted,
+  lower_bound,
+  upper_bound
+FROM historical
+UNION ALL
+SELECT
+  date,
+  CAST(NULL AS INT64) AS actual,  -- Explicitly cast NULL to match type
+  predicted,
+  lower_bound,
+  upper_bound
+FROM forecast
+ORDER BY date;
+
+-- 📊 Chart this to show historical + forecast together!
+# -- 📊 Chart this to show historical + forecast together!
+# ============================================================================
+# VISUALIZATION: Forecast with Confidence Interval Bands
+# Add this as a Python cell right after the combined historical + forecast SQL query
+# ============================================================================
+
+import matplotlib.pyplot as plt
+import matplotlib.dates as mdates
+import pandas as pd
+
+# The query result from the previous cell should be stored in a DataFrame
+# In BigQuery Notebooks, you can use %%bigquery to store results automatically
+# For this example, we'll query it directly
+
+from google.cloud import bigquery
+client = bigquery.Client()
+
+# Combined query for historical + forecast
+query = """
+WITH forecast AS (
+  SELECT
+    DATE(forecast_timestamp) AS date,
+    forecast_value AS predicted,
+    prediction_interval_lower_bound AS lower_bound,
+    prediction_interval_upper_bound AS upper_bound
+  FROM ML.FORECAST(
+    MODEL `tests-387109.ad_demo_dataset.transaction_arima_model`,
+    STRUCT(14 AS horizon, 0.95 AS confidence_level)
+  )
+),
+historical AS (
+  SELECT
+    transaction_date AS date,
+    transaction_count AS actual,
+    CAST(NULL AS FLOAT64) AS predicted,
+    CAST(NULL AS FLOAT64) AS lower_bound,
+    CAST(NULL AS FLOAT64) AS upper_bound
+  FROM `tests-387109.ad_demo_dataset.daily_transactions`
+  WHERE transaction_date >= DATE_SUB(CURRENT_DATE(), INTERVAL 30 DAY)
+)
+SELECT
+  date,
+  actual,
+  predicted,
+  lower_bound,
+  upper_bound
+FROM historical
+UNION ALL
+SELECT
+  date,
+  CAST(NULL AS INT64) AS actual,
+  predicted,
+  lower_bound,
+  upper_bound
+FROM forecast
+ORDER BY date
+"""
+
+# Replace with your actual project and dataset
+query = query.replace('tests-387109.ad_demo_dataset', 'tests-387109.ad_demo_dataset')
+
+# Execute query and get results
+df = client.query(query).to_dataframe()
+
+# Separate historical and forecast data for plotting
+df_historical = df[df['actual'].notna()].copy()
+df_forecast = df[df['predicted'].notna()].copy()
+
+# Create the visualization
+fig, ax = plt.subplots(figsize=(18, 9))
+
+# Plot historical actual data
+ax.plot(df_historical['date'],
+        df_historical['actual'],
+        marker='o',
+        linewidth=3,
+        markersize=7,
+        color='#2E86AB',
+        label='Historical Actual',
+        zorder=4)
+
+# Plot forecast line
+ax.plot(df_forecast['date'],
+        df_forecast['predicted'],
+        marker='s',
+        linewidth=3,
+        markersize=7,
+        color='#F18F01',
+        label='Predicted',
+        linestyle='--',
+        zorder=4)
+
+# Fill confidence interval area (THE SHADED AREA!)
+ax.fill_between(df_forecast['date'],
+                df_forecast['lower_bound'],
+                df_forecast['upper_bound'],
+                alpha=0.25,
+                color='#F18F01',
+                label='95% Confidence Interval',
+                zorder=2)
+
+# Add boundary lines for confidence interval
+ax.plot(df_forecast['date'],
+        df_forecast['upper_bound'],
+        linewidth=1.5,
+        color='#F18F01',
+        linestyle=':',
+        alpha=0.8,
+        label='Upper Bound',
+        zorder=3)
+
+ax.plot(df_forecast['date'],
+        df_forecast['lower_bound'],
+        linewidth=1.5,
+        color='#F18F01',
+        linestyle=':',
+        alpha=0.8,
+        label='Lower Bound',
+        zorder=3)
+
+# Add vertical line to separate historical from forecast
+if len(df_historical) > 0:
+    last_historical_date = df_historical['date'].max()
+    ax.axvline(x=last_historical_date, color='gray', linestyle='--',
+               linewidth=2, alpha=0.5, zorder=1)
+
+    # Add annotation
+    ylim = ax.get_ylim()
+    ax.text(last_historical_date, ylim[1] * 0.97,
+            '  ← Historical  |  Forecast →  ',
+            rotation=0,
+            verticalalignment='top',
+            horizontalalignment='center',
+            fontsize=11,
+            color='gray',
+            bbox=dict(boxstyle='round,pad=0.5', facecolor='white', alpha=0.8))
+
+# Formatting
+ax.set_title('Transaction Forecast with 95% Confidence Intervals\n' +
+             '📊 The Shaded Orange Area Shows the "Normal" Expected Range',
+             fontsize=18, fontweight='bold', pad=20)
+ax.set_xlabel('Date', fontsize=14, fontweight='bold')
+ax.set_ylabel('Transaction Count', fontsize=14, fontweight='bold')
+ax.legend(fontsize=12, loc='upper left', framealpha=0.95, shadow=True)
+ax.grid(True, alpha=0.3, linestyle='--', linewidth=0.7)
+
+# Format x-axis dates
+ax.xaxis.set_major_formatter(mdates.DateFormatter('%b %d'))
+ax.xaxis.set_major_locator(mdates.DayLocator(interval=3))
+plt.xticks(rotation=45, ha='right')
+
+# Add informative annotation box
+textstr = ('💡 KEY INSIGHT:\n'
+           '• Actual values INSIDE shaded area = NORMAL\n'
+           '• Actual values OUTSIDE shaded area = ANOMALY\n'
+           '• 95% confidence means we expect 95% of\n'
+           '  future values to fall within this range')
+props = dict(boxstyle='round', facecolor='wheat', alpha=0.85, edgecolor='orange', linewidth=2)
+ax.text(0.02, 0.98, textstr, transform=ax.transAxes, fontsize=11,
+        verticalalignment='top', bbox=props, family='monospace')
+
+# Add statistics box
+if len(df_forecast) > 0:
+    avg_predicted = df_forecast['predicted'].mean()
+    avg_lower = df_forecast['lower_bound'].mean()
+    avg_upper = df_forecast['upper_bound'].mean()
+
+    stats_text = (f'📈 FORECAST STATISTICS:\n'
+                  f'Average Predicted: {avg_predicted:,.0f}\n'
+                  f'Average Range: {avg_lower:,.0f} - {avg_upper:,.0f}\n'
+                  f'Forecast Days: {len(df_forecast)}')
+
+    ax.text(0.98, 0.98, stats_text, transform=ax.transAxes, fontsize=10,
+            verticalalignment='top', horizontalalignment='right',
+            bbox=dict(boxstyle='round', facecolor='lightblue', alpha=0.85),
+            family='monospace')
+
+plt.tight_layout()
+plt.show()
+
+# Print summary
+print("\n" + "="*80)
+print("📊 FORECAST VISUALIZATION COMPLETE")
+print("="*80)
+print(f"\n✅ Historical data points: {len(df_historical)}")
+print(f"✅ Forecast days: {len(df_forecast)}")
+print(f"\n🎯 Date range:")
+print(f"   From: {df['date'].min()}")
+print(f"   To:   {df['date'].max()}")
+print(f"\n💡 The shaded orange area represents the 95% confidence interval")
+print(f"   Transactions outside this range will be flagged as ANOMALIES!")
+print("\n" + "="*80)
+%%bigquery
+
+select * FROM ML.DETECT_ANOMALIES(
+  MODEL `tests-387109.ad_demo_dataset.transaction_arima_model`,
+  STRUCT(0.95 AS anomaly_prob_threshold)
+)
+%%bigquery
+# Run ML.DETECT_ANOMALIES and store results
+CREATE OR REPLACE TABLE `tests-387109.ad_demo_dataset.detected_anomalies` AS
+SELECT
+  transaction_date,
+  transaction_count AS actual_count,
+  lower_bound,
+  upper_bound,
+  is_anomaly,
+  anomaly_probability,
+  CASE
+    WHEN is_anomaly AND transaction_count > upper_bound THEN 'HIGH'
+    WHEN is_anomaly AND transaction_count < lower_bound THEN 'LOW'
+    ELSE 'NORMAL'
+  END AS anomaly_type
+FROM ML.DETECT_ANOMALIES(
+  MODEL `tests-387109.ad_demo_dataset.transaction_arima_model`,
+  STRUCT(0.95 AS anomaly_prob_threshold)
+);
+
+%%bigquery
+SELECT
+  transaction_date,
+  actual_count,
+  anomaly_type,
+  anomaly_probability,
+  lower_bound,
+  upper_bound
+FROM `tests-387109.ad_demo_dataset.detected_anomalies`
+WHERE is_anomaly = TRUE
+ORDER BY anomaly_probability DESC;
+-- View detected anomalies
+SELECT
+  transaction_date,
+  anomaly_type,
+  actual_count,
+  predicted_count,
+  deviation_percentage,
+  success_rate_pct,
+  avg_latency_ms
+FROM `PROJECT_ID.DATASET_ID.detected_anomalies`
+WHERE is_anomaly = TRUE
+ORDER BY ABS(deviation_percentage) DESC;
+
+-- 🚨 This shows all anomalies ranked by severity!
+%%bigquery
+# -- Get detailed context for anomalies from the daily aggregations
+CREATE OR REPLACE TABLE `tests-387109.ad_demo_dataset.anomaly_context` AS
+SELECT
+  date(a.transaction_date) transaction_date,
+  a.anomaly_type,
+  a.actual_count,
+  a.anomaly_probability,
+
+  -- Add business context from daily table
+  d.avg_latency_ms,
+  d.max_latency_ms,
+  d.success_rate_pct,
+  d.unique_users,
+  d.unique_categories,
+  d.unique_payment_methods
+
+FROM `tests-387109.ad_demo_dataset.detected_anomalies` AS a
+JOIN `tests-387109.ad_demo_dataset.daily_transactions` AS d
+  ON date(a.transaction_date) = d.transaction_date
+WHERE a.is_anomaly = TRUE
+ORDER BY a.anomaly_probability DESC;
+%%bigquery
+SELECT *
+FROM `tests-387109.ad_demo_dataset.anomaly_context`
+ORDER BY anomaly_probability DESC;
+# TIER 3: Gemini Root Cause Analysis
+---
+
+
+## Step 3.1: Setup Gemini Model (One-Time)
+
+%%bigquery --project tests-387109
+
+CREATE EXTERNAL CONNECTION IF NOT EXISTS `tests-387109.us.vertex_ai_connection`
+OPTIONS(
+    connection_type='CLOUD_RESOURCE',
+    location='us'
+);
+
+CREATE OR REPLACE MODEL `tests-387109.ad_demo_dataset.gemini_model`
+REMOTE WITH CONNECTION `tests-387109.us.vertex_ai_connection`
+OPTIONS(endpoint='gemini-2.5-flash');
+
+%%bigquery df_gemini_rca --project tests-387109
+
+DECLARE anomaly_date DATE DEFAULT (
+    SELECT DATE(timestamp)
+    FROM `tests-387109.ad_demo_dataset.checkout_logs`
+    WHERE is_success = FALSE
+    GROUP BY 1
+    ORDER BY COUNT(*) DESC
+    LIMIT 1
+);
+
+SELECT ml_generate_text_llm_result AS analysis
+FROM ML.GENERATE_TEXT(
+    MODEL `tests-387109.ad_demo_dataset.gemini_model`,
+    (
+        SELECT CONCAT(
+            'You are a revenue analyst. On ', CAST(anomaly_date AS STRING),
+            ', we detected a transaction anomaly. Analyze this failure breakdown:\n\n',
+            TO_JSON_STRING(ARRAY_AGG(STRUCT(product_category, payment_method, failed_count))),
+            '\n\nProvide: 1) Root cause, 2) Most impacted segment, 3) Fix, 4) Prevention'
+        ) AS prompt
+        FROM (
+            SELECT product_category, payment_method, COUNT(*) AS failed_count
+            FROM `tests-387109.ad_demo_dataset.checkout_logs`
+            WHERE DATE(timestamp) = anomaly_date AND is_success = FALSE
+            GROUP BY 1, 2
+            ORDER BY 3 DESC
+            LIMIT 5
+        )
+    ),
+    STRUCT(0.7 AS temperature, 1024 AS max_output_tokens, TRUE AS flatten_json_output)
+);
+
+# Display Gemini Analysis
+if 'df_gemini_rca' in locals() and len(df_gemini_rca) > 0:
+    print("🤖 GEMINI ROOT CAUSE ANALYSIS")
+    print("=" * 80)
+    print(df_gemini_rca.iloc[0]['analysis'])
+    print("=" * 80)
+
+
+# Tier 4: Fraud Pattern Detection
+
+
+
+## Step 4.1: Detect Credential Stuffing with MATCH_RECOGNIZE
+**Pattern:** 3+ login failures → 1 success → 1 checkout attempt
+# Inject fraud pattern
+def inject_fraud_pattern():
+    data = []
+    suspect_user = 'bot_user_1337'
+    suspect_ip = '104.28.1.1'
+    t0 = datetime.now() - timedelta(minutes=10)
+
+    for i in range(3):
+        data.append({
+            'timestamp': t0 + timedelta(seconds=i * 5),
+            'user_id': suspect_user,
+            'ip_address': suspect_ip,
+            'is_success': False,
+            'latency_ms': 50,
+            'product_category': 'AUTH',
+            'transaction_id': f'FRAUD_FAIL_{i}',
+            'payment_method': 'LOGIN_FAILURE'
+        })
+
+    data.append({
+        'timestamp': t0 + timedelta(seconds=20),
+        'user_id': suspect_user,
+        'ip_address': suspect_ip,
+        'is_success': True,
+        'latency_ms': 50,
+        'product_category': 'AUTH',
+        'transaction_id': 'FRAUD_SUCCESS',
+        'payment_method': 'LOGIN_SUCCESS'
+    })
+
+    data.append({
+        'timestamp': t0 + timedelta(seconds=25),
+        'user_id': suspect_user,
+        'ip_address': suspect_ip,
+        'is_success': False,
+        'latency_ms': 50,
+        'product_category': 'Electronics',
+        'transaction_id': 'FRAUD_CHECKOUT',
+        'payment_method': 'CHECKOUT_ATTEMPT'
+    })
+
+    df_fraud = pd.DataFrame(data)
+    job_config = bigquery.LoadJobConfig(write_disposition="WRITE_APPEND")
+    CLIENT.load_table_from_dataframe(
+        df_fraud, 'tests-387109.ad_demo_dataset.checkout_logs', job_config=job_config
+    ).result()
+
+inject_fraud_pattern()
+
+%%bigquery df_fraud --project tests-387109
+
+SELECT
+    suspect_ip,
+    suspect_user,
+    start_time,
+    end_time,
+    TIMESTAMP_DIFF(end_time, start_time, SECOND) AS attack_duration_sec
+FROM `tests-387109.ad_demo_dataset.checkout_logs`
+MATCH_RECOGNIZE (
+    PARTITION BY ip_address, user_id
+    ORDER BY timestamp
+    MEASURES
+        FIRST(timestamp) AS start_time,
+        LAST(timestamp) AS end_time,
+        LAST(ip_address) AS suspect_ip,
+        LAST(user_id) AS suspect_user
+    ONE ROW PER MATCH
+    AFTER MATCH SKIP TO LAST checkout
+    PATTERN (fail{3,} success checkout)
+    DEFINE
+        fail AS payment_method = 'LOGIN_FAILURE',
+        success AS payment_method = 'LOGIN_SUCCESS',
+        checkout AS payment_method = 'CHECKOUT_ATTEMPT'
+)
+WHERE start_time >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 1 HOUR);
+
+# Display Fraud Detection Results
+if len(df_fraud) > 0:
+    print("🛡️ CREDENTIAL STUFFING ATTACK DETECTED")
+    display(df_fraud)
+
+# Summary
+
+
+
+## Three-Tier Detection Strategy Demonstrated:
+
+### ✅ Tier 1: TimesFM
+- **Zero training required**
+- Detected 5000ms latency spike instantly
+- Use for: Real-time operational metrics
+
+### ✅ Tier 2: ARIMA+
+- **Statistical forecasting model**
+- Detected 30% transaction drop with confidence bounds
+- Use for: Business KPIs, revenue metrics
+
+### ✅ Tier 3: Gemini
+- **AI-powered analysis**
+- Automated root cause identification
+- Use for: Incident triage, recommendations
+
+### ✅ Tier 4: MATCH_RECOGNIZE
+- **Pattern-based detection**
+- Sequential fraud pattern detection
+- Use for: Security, abuse prevention
+
+---
+
+## 🎯 Production Recommendations:
+- **Latency/Errors:** TimesFM (real-time alerts)
+- **Revenue/DAU:** ARIMA+ (forecasting + detection)
+- **Incidents:** Gemini (automated RCA)
+- **Fraud:** MATCH_RECOGNIZE (pattern matching)
+
+
+
+# Cleanup
+# Optional: Cleanup
+# Uncomment to delete demo resources
+
+# CLIENT.delete_dataset('tests-387109.ad_demo_dataset', delete_contents=True, not_found_ok=True)
+# print("✅ Cleanup complete")
